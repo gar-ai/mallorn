@@ -75,6 +75,14 @@ enum Commands {
         /// Buffer size for streaming mode (default: 64MB)
         #[arg(long, default_value = "67108864")]
         buffer_size: usize,
+
+        /// Public key file to verify signed patches (MSIG envelope)
+        #[arg(long, value_name = "PUBKEY")]
+        verify_key: Option<PathBuf>,
+
+        /// Minimum version to accept for signed patches (downgrade protection)
+        #[arg(long, value_name = "N")]
+        min_version: Option<u64>,
     },
 
     /// Verify a patch can be applied to a model
@@ -363,7 +371,17 @@ fn main() -> anyhow::Result<()> {
             output,
             streaming,
             buffer_size,
-        } => patch::run(&model, &patch, &output, streaming, buffer_size),
+            verify_key,
+            min_version,
+        } => patch::run(
+            &model,
+            &patch,
+            &output,
+            streaming,
+            buffer_size,
+            verify_key.as_deref(),
+            min_version,
+        ),
 
         Commands::Verify { model, patch } => verify::run(&model, &patch),
 

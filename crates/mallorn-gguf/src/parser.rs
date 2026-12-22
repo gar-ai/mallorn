@@ -43,6 +43,8 @@ pub struct GGUFModel {
     pub raw_data: Vec<u8>,
     /// Alignment (default 32)
     pub alignment: u64,
+    /// Byte offset where the tensor data section starts
+    pub data_start: u64,
 }
 
 /// A tensor in a GGUF model
@@ -292,6 +294,9 @@ impl GGUFParser {
             .get("general.alignment")
             .and_then(|v| v.as_u64())
             .unwrap_or(32);
+        if alignment == 0 {
+            return Err(ParseError::Malformed("Invalid alignment: 0".into()));
+        }
 
         // Parse tensor info
         let mut tensor_infos = Vec::with_capacity(tensor_count as usize);
@@ -333,6 +338,7 @@ impl GGUFParser {
             tensors,
             raw_data: data.to_vec(),
             alignment,
+            data_start,
         })
     }
 
@@ -512,6 +518,9 @@ impl Default for GGUFParser {
 
 /// Align offset to boundary
 fn align_offset(offset: u64, alignment: u64) -> u64 {
+    if alignment == 0 {
+        return offset;
+    }
     offset.div_ceil(alignment) * alignment
 }
 
@@ -581,5 +590,24 @@ mod tests {
     fn test_datatype_conversion() {
         assert_eq!(DataType::from(GGMLType::F32), DataType::Float32);
         assert_eq!(DataType::from(GGMLType::Q4K), DataType::Q4K);
+    }
+
+    #[test]
+    fn test_zero_alignment_rejected() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count = 0
+        buf.extend_from_slice(&1u64.to_le_bytes()); // metadata_kv_count = 1
+        // key: "general.alignment"
+        let key = b"general.alignment";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&value_types::UINT32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // alignment = 0
+
+        let parser = GGUFParser::new();
+        let result = parser.parse(&buf);
+        assert!(matches!(result, Err(ParseError::Malformed(_))));
     }
 }

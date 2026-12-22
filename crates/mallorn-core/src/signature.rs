@@ -139,7 +139,10 @@ impl SignedPatch {
         // Parse patch data length
         let patch_len = u32::from_le_bytes(data[108..112].try_into().unwrap()) as usize;
 
-        if data.len() < 112 + patch_len {
+        let expected_len = 112usize
+            .checked_add(patch_len)
+            .ok_or(SignatureError::InvalidFormat)?;
+        if data.len() != expected_len {
             return Err(SignatureError::InvalidFormat);
         }
 
@@ -301,6 +304,21 @@ mod tests {
         assert!(matches!(
             signed.verify(),
             Err(SignatureError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn test_trailing_bytes_rejected() {
+        let (signing_key, _) = generate_keypair();
+        let patch_data = b"authentic patch".to_vec();
+        let signed = SignedPatch::new(patch_data, &signing_key, 1).unwrap();
+
+        let mut bytes = signed.to_bytes();
+        bytes.extend_from_slice(b"trailing unauthenticated garbage");
+
+        assert!(matches!(
+            SignedPatch::from_bytes(&bytes),
+            Err(SignatureError::InvalidFormat)
         ));
     }
 }

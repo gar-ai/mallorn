@@ -369,13 +369,14 @@ impl NeuralCompressor {
                 zero_runs.push(run_length);
                 run_length = 0;
 
-                // Extract exponent and mantissa from non-zero float
+                // Extract exponent (8 bits) and sign + mantissa (1 + 23 = 24 bits)
+                // Pack sign into bit 23 of the 3-byte mantissa slot so all 32 bits survive roundtrip
                 let bits = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let exp_byte = ((bits >> 23) & 0x1FF) as u8;
-                let mantissa = bits & 0x7FFFFF;
+                let exp_byte = ((bits >> 23) & 0xFF) as u8;
+                let sign_and_mantissa = ((bits >> 8) & 0x800000) | (bits & 0x7FFFFF);
 
                 non_zero_exponents.push(exp_byte);
-                non_zero_mantissas.extend_from_slice(&mantissa.to_le_bytes()[..3]);
+                non_zero_mantissas.extend_from_slice(&sign_and_mantissa.to_le_bytes()[..3]);
             }
         }
         // Final run of zeros (if any)
@@ -411,47 +412,58 @@ impl NeuralCompressor {
 
     /// Decompress sparse float32 data
     fn decompress_sparse_f32(&self, data: &[u8]) -> Result<Vec<u8>, CompressionError> {
-        if data.len() < 9 {
-            return Err(CompressionError::InvalidData);
-        }
-
         let mut pos = 0;
 
         // Read num_floats
-        let num_floats =
-            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
+        let num_floats = read_u32_le(data, &mut pos)? as usize;
 
         // Read runs
-        let runs_len =
-            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
-        if pos + runs_len > data.len() {
+        let runs_len = read_u32_le(data, &mut pos)? as usize;
+        let runs_slice = read_slice(data, &mut pos, runs_len)?;
+        let zero_runs = decode_varints(runs_slice)?;
+        if zero_runs.is_empty() {
             return Err(CompressionError::InvalidData);
         }
-        let zero_runs = decode_varints(&data[pos..pos + runs_len]);
-        pos += runs_len;
 
         // Read compressed exponents
-        if pos + 4 > data.len() {
-            return Err(CompressionError::InvalidData);
-        }
-        let exp_len =
-            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
-        if pos + exp_len > data.len() {
-            return Err(CompressionError::InvalidData);
-        }
-        let exponents = zstd::decode_all(std::io::Cursor::new(&data[pos..pos + exp_len]))
+        let exp_len = read_u32_le(data, &mut pos)? as usize;
+        let exp_slice = read_slice(data, &mut pos, exp_len)?;
+        let exponents = zstd::decode_all(std::io::Cursor::new(exp_slice))
             .map_err(|e| CompressionError::DecompressionFailed(e.to_string()))?;
-        pos += exp_len;
 
         // Read compressed mantissas
         let mantissas = zstd::decode_all(std::io::Cursor::new(&data[pos..]))
             .map_err(|e| CompressionError::DecompressionFailed(e.to_string()))?;
 
+        // Validate counts before allocating / indexing
+        let non_zero_count = zero_runs.len() - 1;
+        if exponents.len() != non_zero_count {
+            return Err(CompressionError::InvalidData);
+        }
+        let expected_mant_len = exponents
+            .len()
+            .checked_mul(3)
+            .ok_or(CompressionError::InvalidData)?;
+        if mantissas.len() != expected_mant_len {
+            return Err(CompressionError::InvalidData);
+        }
+
+        let mut total_floats = non_zero_count;
+        for &run_len in &zero_runs {
+            total_floats = total_floats
+                .checked_add(run_len as usize)
+                .ok_or(CompressionError::InvalidData)?;
+        }
+        if total_floats != num_floats {
+            return Err(CompressionError::InvalidData);
+        }
+
+        let total_bytes = num_floats
+            .checked_mul(4)
+            .ok_or(CompressionError::InvalidData)?;
+
         // Reconstruct: interleave zeros and non-zero values
-        let mut result = Vec::with_capacity(num_floats * 4);
+        let mut result = Vec::with_capacity(total_bytes);
         let mut value_idx = 0;
 
         for (run_idx, &run_len) in zero_runs.iter().enumerate() {
@@ -461,16 +473,18 @@ impl NeuralCompressor {
             }
 
             // Write non-zero value (if not the trailing run)
-            if run_idx < zero_runs.len() - 1 && value_idx < exponents.len() {
+            if run_idx < zero_runs.len() - 1 {
                 let exp_byte = exponents[value_idx] as u32;
-                let mantissa = u32::from_le_bytes([
+                let raw_mant = u32::from_le_bytes([
                     mantissas[value_idx * 3],
                     mantissas[value_idx * 3 + 1],
                     mantissas[value_idx * 3 + 2],
                     0,
-                ]) & 0x7FFFFF;
+                ]);
+                let sign = (raw_mant & 0x800000) << 8;
+                let mantissa = raw_mant & 0x7FFFFF;
 
-                let bits = (exp_byte << 23) | mantissa;
+                let bits = sign | (exp_byte << 23) | mantissa;
                 result.extend_from_slice(&bits.to_le_bytes());
                 value_idx += 1;
             }
@@ -586,40 +600,28 @@ impl NeuralCompressor {
 
     /// Decompress byte-plane separated float32 data
     fn decompress_byteplane_f32(&self, data: &[u8]) -> Result<Vec<u8>, CompressionError> {
-        if data.len() < 4 {
-            return Err(CompressionError::InvalidData);
-        }
-
         let mut pos = 0;
 
         // Read num_floats
-        let num_floats =
-            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
+        let num_floats = read_u32_le(data, &mut pos)? as usize;
 
         // Read and decompress plane 0
-        let len0 =
-            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
-        let plane0_delta = zstd::decode_all(std::io::Cursor::new(&data[pos..pos + len0]))
+        let len0 = read_u32_le(data, &mut pos)? as usize;
+        let slice0 = read_slice(data, &mut pos, len0)?;
+        let plane0_delta = zstd::decode_all(std::io::Cursor::new(slice0))
             .map_err(|e| CompressionError::DecompressionFailed(e.to_string()))?;
-        pos += len0;
 
         // Read and decompress plane 1
-        let len1 =
-            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
-        let plane1_delta = zstd::decode_all(std::io::Cursor::new(&data[pos..pos + len1]))
+        let len1 = read_u32_le(data, &mut pos)? as usize;
+        let slice1 = read_slice(data, &mut pos, len1)?;
+        let plane1_delta = zstd::decode_all(std::io::Cursor::new(slice1))
             .map_err(|e| CompressionError::DecompressionFailed(e.to_string()))?;
-        pos += len1;
 
         // Read and decompress plane 2
-        let len2 =
-            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
-        let plane2_delta = zstd::decode_all(std::io::Cursor::new(&data[pos..pos + len2]))
+        let len2 = read_u32_le(data, &mut pos)? as usize;
+        let slice2 = read_slice(data, &mut pos, len2)?;
+        let plane2_delta = zstd::decode_all(std::io::Cursor::new(slice2))
             .map_err(|e| CompressionError::DecompressionFailed(e.to_string()))?;
-        pos += len2;
 
         // Decompress plane 3 (rest of data)
         let plane3_delta = zstd::decode_all(std::io::Cursor::new(&data[pos..]))
@@ -631,8 +633,20 @@ impl NeuralCompressor {
         let plane2 = delta_decode(&plane2_delta);
         let plane3 = delta_decode(&plane3_delta);
 
+        if plane0.len() != num_floats
+            || plane1.len() != num_floats
+            || plane2.len() != num_floats
+            || plane3.len() != num_floats
+        {
+            return Err(CompressionError::InvalidData);
+        }
+
+        let total_bytes = num_floats
+            .checked_mul(4)
+            .ok_or(CompressionError::InvalidData)?;
+
         // Interleave back to float32
-        let mut result = Vec::with_capacity(num_floats * 4);
+        let mut result = Vec::with_capacity(total_bytes);
         for i in 0..num_floats {
             result.push(plane0[i]);
             result.push(plane1[i]);
@@ -645,22 +659,18 @@ impl NeuralCompressor {
 
     /// Decompress float16 data
     fn decompress_f16(&self, data: &[u8]) -> Result<Vec<u8>, CompressionError> {
-        if data.len() < 5 || data[0] != BYTEPLANE_F16_FORMAT {
+        if data.is_empty() || data[0] != BYTEPLANE_F16_FORMAT {
             return Err(CompressionError::InvalidData);
         }
 
         let mut pos = 1;
 
-        let num_floats =
-            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
+        let num_floats = read_u32_le(data, &mut pos)? as usize;
 
-        let len0 =
-            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
-        let plane0_delta = zstd::decode_all(std::io::Cursor::new(&data[pos..pos + len0]))
+        let len0 = read_u32_le(data, &mut pos)? as usize;
+        let slice0 = read_slice(data, &mut pos, len0)?;
+        let plane0_delta = zstd::decode_all(std::io::Cursor::new(slice0))
             .map_err(|e| CompressionError::DecompressionFailed(e.to_string()))?;
-        pos += len0;
 
         let plane1_delta = zstd::decode_all(std::io::Cursor::new(&data[pos..]))
             .map_err(|e| CompressionError::DecompressionFailed(e.to_string()))?;
@@ -668,7 +678,15 @@ impl NeuralCompressor {
         let plane0 = delta_decode(&plane0_delta);
         let plane1 = delta_decode(&plane1_delta);
 
-        let mut result = Vec::with_capacity(num_floats * 2);
+        if plane0.len() != num_floats || plane1.len() != num_floats {
+            return Err(CompressionError::InvalidData);
+        }
+
+        let total_bytes = num_floats
+            .checked_mul(2)
+            .ok_or(CompressionError::InvalidData)?;
+
+        let mut result = Vec::with_capacity(total_bytes);
         for i in 0..num_floats {
             result.push(plane0[i]);
             result.push(plane1[i]);
@@ -679,41 +697,46 @@ impl NeuralCompressor {
 
     /// Decompress dense float32 data
     fn decompress_dense_f32(&self, data: &[u8]) -> Result<Vec<u8>, CompressionError> {
-        if data.len() < 4 {
-            return Err(CompressionError::InvalidData);
-        }
+        let mut pos = 0;
 
         // Read exponent data length
-        let exp_len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
-        if data.len() < 4 + exp_len {
-            return Err(CompressionError::InvalidData);
-        }
+        let exp_len = read_u32_le(data, &mut pos)? as usize;
+        let exp_slice = read_slice(data, &mut pos, exp_len)?;
 
         // Decompress exponents
-        let exponents = zstd::decode_all(std::io::Cursor::new(&data[4..4 + exp_len]))
+        let exponents = zstd::decode_all(std::io::Cursor::new(exp_slice))
             .map_err(|e| CompressionError::DecompressionFailed(e.to_string()))?;
 
         // Decompress mantissas
-        let mantissas = zstd::decode_all(std::io::Cursor::new(&data[4 + exp_len..]))
+        let mantissas = zstd::decode_all(std::io::Cursor::new(&data[pos..]))
             .map_err(|e| CompressionError::DecompressionFailed(e.to_string()))?;
 
         let num_floats = exponents.len();
-        if mantissas.len() != num_floats * 3 {
+        let expected_mant_len = num_floats
+            .checked_mul(3)
+            .ok_or(CompressionError::InvalidData)?;
+        if mantissas.len() != expected_mant_len {
             return Err(CompressionError::InvalidData);
         }
 
+        let total_bytes = num_floats
+            .checked_mul(4)
+            .ok_or(CompressionError::InvalidData)?;
+
         // Reconstruct float32 values
-        let mut result = Vec::with_capacity(num_floats * 4);
+        let mut result = Vec::with_capacity(total_bytes);
         for i in 0..num_floats {
             let exp_byte = exponents[i] as u32;
-            let mantissa = u32::from_le_bytes([
+            let raw_mant = u32::from_le_bytes([
                 mantissas[i * 3],
                 mantissas[i * 3 + 1],
                 mantissas[i * 3 + 2],
                 0,
-            ]) & 0x7FFFFF;
+            ]);
+            let sign = (raw_mant & 0x800000) << 8;
+            let mantissa = raw_mant & 0x7FFFFF;
 
-            let bits = (exp_byte << 23) | mantissa;
+            let bits = sign | (exp_byte << 23) | mantissa;
             result.extend_from_slice(&bits.to_le_bytes());
         }
 
@@ -778,14 +801,48 @@ fn encode_varints(values: &[u32]) -> Vec<u8> {
     result
 }
 
+/// Bounds-checked u32 little-endian reader
+fn read_u32_le(data: &[u8], pos: &mut usize) -> Result<u32, CompressionError> {
+    let end = pos.checked_add(4).ok_or(CompressionError::InvalidData)?;
+    if end > data.len() {
+        return Err(CompressionError::InvalidData);
+    }
+    let val = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
+    *pos = end;
+    Ok(val)
+}
+
+/// Bounds-checked slice reader
+fn read_slice<'a>(
+    data: &'a [u8],
+    pos: &mut usize,
+    len: usize,
+) -> Result<&'a [u8], CompressionError> {
+    let end = pos.checked_add(len).ok_or(CompressionError::InvalidData)?;
+    if end > data.len() {
+        return Err(CompressionError::InvalidData);
+    }
+    let slice = &data[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
 /// Decode variable-length integers back to u32 values
-fn decode_varints(data: &[u8]) -> Vec<u32> {
+fn decode_varints(data: &[u8]) -> Result<Vec<u32>, CompressionError> {
     let mut result = Vec::new();
     let mut val = 0u32;
-    let mut shift = 0;
+    let mut shift = 0u32;
 
     for &byte in data {
-        val |= ((byte & 0x7F) as u32) << shift;
+        if shift >= 32 {
+            return Err(CompressionError::InvalidData);
+        }
+        let low = (byte & 0x7F) as u32;
+        // On the 5th byte (shift == 28), only the low 4 bits fit in u32
+        if shift == 28 && (low >> 4) != 0 {
+            return Err(CompressionError::InvalidData);
+        }
+        val |= low << shift;
         if byte & 0x80 == 0 {
             result.push(val);
             val = 0;
@@ -795,7 +852,12 @@ fn decode_varints(data: &[u8]) -> Vec<u32> {
         }
     }
 
-    result
+    // Reject truncated trailing varint
+    if shift != 0 {
+        return Err(CompressionError::InvalidData);
+    }
+
+    Ok(result)
 }
 
 impl Compressor for NeuralCompressor {
@@ -1173,7 +1235,7 @@ impl SparseCompressor {
         }
 
         // Decode runs
-        let runs = decode_varints(&data[pos..pos + runs_len]);
+        let runs = decode_varints(&data[pos..pos + runs_len])?;
         pos += runs_len;
 
         // Decompress values
@@ -1768,6 +1830,83 @@ mod tests {
             .decompress(&compressed, DataType::Float32)
             .unwrap();
         assert_eq!(decompressed.len(), data.len());
+    }
+
+    #[test]
+    fn test_neural_sparse_f32_negative_floats_roundtrip() {
+        // Sparse f32 tensor (>50% zeros) containing negative floats, -0.0, subnormals, and edge values
+        let mut floats = vec![0.0f32; 200];
+        floats[0] = -1.0;
+        floats[10] = -0.000123456;
+        floats[25] = -std::f32::consts::PI;
+        floats[50] = -0.0;
+        floats[75] = f32::NEG_INFINITY;
+        floats[100] = f32::MIN;
+        floats[125] = -f32::MIN_POSITIVE;
+        floats[150] = 42.5;
+        floats[199] = -1e-40; // negative subnormal
+
+        let data: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+        let compressor = NeuralCompressor::new(3);
+        let compressed = compressor.compress(&data, DataType::Float32).unwrap();
+        assert_eq!(compressed[0], SPARSE_FORMAT);
+
+        let decompressed = compressor
+            .decompress(&compressed, DataType::Float32)
+            .unwrap();
+        assert_eq!(decompressed, data);
+    }
+
+    #[test]
+    fn test_neural_decompress_malformed_inputs_return_err() {
+        let compressor = NeuralCompressor::new(3);
+
+        // Truncated byteplane f32 (would previously panic on slice/indexing)
+        assert!(compressor
+            .decompress(&[BYTEPLANE_FORMAT, 10, 0, 0, 0], DataType::Float32)
+            .is_err());
+        assert!(compressor
+            .decompress(
+                &[BYTEPLANE_FORMAT, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0x7F],
+                DataType::Float32
+            )
+            .is_err());
+
+        // Truncated f16
+        assert!(compressor
+            .decompress(&[BYTEPLANE_F16_FORMAT, 1, 0, 0, 0], DataType::Float16)
+            .is_err());
+        assert!(compressor
+            .decompress(
+                &[BYTEPLANE_F16_FORMAT, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0x7F],
+                DataType::Float16
+            )
+            .is_err());
+
+        // Malformed sparse f32 with overlong varint (shift overflow)
+        assert!(compressor
+            .decompress(
+                &[
+                    SPARSE_FORMAT,
+                    1,
+                    0,
+                    0,
+                    0, // num_floats = 1
+                    6,
+                    0,
+                    0,
+                    0, // runs_len = 6
+                    0x80,
+                    0x80,
+                    0x80,
+                    0x80,
+                    0x80,
+                    0x80,
+                ],
+                DataType::Float32
+            )
+            .is_err());
     }
 
     #[test]

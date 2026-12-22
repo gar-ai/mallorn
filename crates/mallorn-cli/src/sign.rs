@@ -10,10 +10,29 @@ use std::path::Path;
 pub fn generate(private_key_path: &Path, public_key_path: &Path) -> Result<()> {
     let (signing_key, verifying_key) = generate_keypair();
 
-    // Save private key
+    // Save private key with restricted permissions (0600 on Unix)
     let private_bytes = signing_key.to_bytes();
-    fs::write(private_key_path, private_bytes)
-        .with_context(|| format!("Failed to write private key to {:?}", private_key_path))?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(private_key_path)
+            .with_context(|| format!("Failed to create private key {:?}", private_key_path))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("Failed to set permissions on {:?}", private_key_path))?;
+        file.write_all(&private_bytes)
+            .with_context(|| format!("Failed to write private key to {:?}", private_key_path))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(private_key_path, private_bytes)
+            .with_context(|| format!("Failed to write private key to {:?}", private_key_path))?;
+    }
 
     // Save public key
     let public_bytes = verifying_key.to_bytes();
@@ -166,4 +185,26 @@ pub fn extract(signed_patch_path: &Path, output_path: &Path) -> Result<()> {
     println!("  Size:   {} bytes", signed.patch_data.len());
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_generate_private_key_permissions_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let priv_path = dir.path().join("test.key");
+        let pub_path = dir.path().join("test.pub");
+
+        generate(&priv_path, &pub_path).unwrap();
+
+        let mode = fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&priv_path).unwrap().len(), SECRET_KEY_LENGTH);
+        assert_eq!(fs::read(&pub_path).unwrap().len(), 32);
+    }
 }
