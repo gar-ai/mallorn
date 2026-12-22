@@ -220,19 +220,23 @@ impl GGUFPatcher {
         // Clone raw data and patch in place
         let mut new_data = old_model.raw_data.clone();
 
-        // Calculate data section start
-        let alignment = old_model.alignment;
-        let data_start = find_data_section_start(&old_model.raw_data, alignment);
+        // Use the actual aligned data section start computed during parsing
+        let data_start = old_model.data_start as usize;
 
         // Update each tensor's data in place
         for old_tensor in &old_model.tensors {
             if let Some(&new_tensor_data) = tensor_updates.get(old_tensor.name.as_str()) {
                 if old_tensor.data.len() == new_tensor_data.len() {
-                    let offset = data_start + old_tensor.offset as usize;
-                    if offset + new_tensor_data.len() <= new_data.len() {
-                        new_data[offset..offset + new_tensor_data.len()]
-                            .copy_from_slice(new_tensor_data);
+                    let offset = data_start
+                        .checked_add(old_tensor.offset as usize)
+                        .ok_or(PatchError::Corrupted)?;
+                    let end = offset
+                        .checked_add(new_tensor_data.len())
+                        .ok_or(PatchError::Corrupted)?;
+                    if end > new_data.len() {
+                        return Err(PatchError::Corrupted);
                     }
+                    new_data[offset..end].copy_from_slice(new_tensor_data);
                 } else {
                     // Different sizes not supported in-place
                     return Err(PatchError::Corrupted);
@@ -310,15 +314,6 @@ impl Default for GGUFPatcher {
     }
 }
 
-/// Find the start of the data section in a GGUF file
-fn find_data_section_start(data: &[u8], alignment: u64) -> usize {
-    // GGUF header is at least 24 bytes, data section is aligned
-    // This is a simplified heuristic - real implementation would parse header
-    let min_header: usize = 24;
-    let aligned = min_header.div_ceil(alignment as usize) * alignment as usize;
-    aligned.min(data.len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,10 +379,133 @@ mod tests {
         assert!(size > 72);
     }
 
+    /// Helper to build a real GGUF v3 binary with metadata and multiple F32 tensors
+    fn build_gguf_v3(
+        model_name: &str,
+        alignment: u32,
+        tensors: &[(&str, &[u64], &[f32])],
+    ) -> Vec<u8> {
+        use crate::parser::GGUF_MAGIC;
+
+        let mut buf = Vec::new();
+        // Header: magic, version=3, tensor_count, metadata_kv_count=2
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&2u64.to_le_bytes());
+
+        // Metadata 1: general.name (STRING = 8)
+        let k1 = b"general.name";
+        buf.extend_from_slice(&(k1.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k1);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(model_name.len() as u64).to_le_bytes());
+        buf.extend_from_slice(model_name.as_bytes());
+
+        // Metadata 2: general.alignment (UINT32 = 4)
+        let k2 = b"general.alignment";
+        buf.extend_from_slice(&(k2.len() as u64).to_le_bytes());
+        buf.extend_from_slice(k2);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&alignment.to_le_bytes());
+
+        // Compute relative offsets for each tensor (aligned)
+        let align = alignment as usize;
+        let mut rel_offsets = Vec::with_capacity(tensors.len());
+        let mut cur_rel = 0usize;
+        for (_, _, values) in tensors {
+            rel_offsets.push(cur_rel as u64);
+            let byte_len = values.len() * 4;
+            cur_rel = (cur_rel + byte_len).div_ceil(align) * align;
+        }
+
+        // Tensor infos
+        for ((name, dims, _), &rel_offset) in tensors.iter().zip(rel_offsets.iter()) {
+            buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            buf.extend_from_slice(name.as_bytes());
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in *dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&(GGMLType::F32 as u32).to_le_bytes());
+            buf.extend_from_slice(&rel_offset.to_le_bytes());
+        }
+
+        // Pad header to alignment boundary (data_start)
+        let data_start = buf.len().div_ceil(align) * align;
+        buf.resize(data_start, 0);
+
+        // Write tensor data at data_start + rel_offset
+        for ((_, _, values), &rel_offset) in tensors.iter().zip(rel_offsets.iter()) {
+            let start = data_start + rel_offset as usize;
+            if buf.len() < start {
+                buf.resize(start, 0);
+            }
+            for &v in *values {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+
+        buf
+    }
+
     #[test]
-    fn test_find_data_section_start() {
-        assert_eq!(find_data_section_start(&[0u8; 100], 32), 32);
-        assert_eq!(find_data_section_start(&[0u8; 100], 64), 64);
-        assert_eq!(find_data_section_start(&[0u8; 20], 32), 20); // Truncated
+    fn test_real_gguf_v3_diff_patch_roundtrip() {
+        use crate::differ::GGUFDiffer;
+        use mallorn_core::DiffOptions;
+
+        // Build two realistic GGUF v3 files where header + metadata + tensor infos
+        // push data_start well past 32 bytes.
+        let w1_old: Vec<f32> = (0..512).map(|i| (i as f32) * 0.01 - 2.5).collect();
+        let mut w1_new = w1_old.clone();
+        w1_new[0] = -42.5;
+        w1_new[255] = 99.25;
+
+        let w2_unchanged: Vec<f32> = (0..256).map(|i| -(i as f32) * 0.1).collect();
+
+        let old_bytes = build_gguf_v3(
+            "test-llama-model",
+            64,
+            &[
+                ("blk.0.attn_q.weight", &[16, 32], &w1_old),
+                ("blk.0.attn_k.weight", &[16, 16], &w2_unchanged),
+            ],
+        );
+        let new_bytes = build_gguf_v3(
+            "test-llama-model",
+            64,
+            &[
+                ("blk.0.attn_q.weight", &[16, 32], &w1_new),
+                ("blk.0.attn_k.weight", &[16, 16], &w2_unchanged),
+            ],
+        );
+
+        let parser = GGUFParser::new();
+        let parsed_old = parser.parse(&old_bytes).unwrap();
+        assert!(parsed_old.data_start > 64);
+
+        // Test with Zstd (non-LZ4) compression to verify differ.compression == Zstd works end-to-end
+        let differ = GGUFDiffer::with_options(DiffOptions {
+            compression: CompressionMethod::Zstd { level: 3 },
+            min_tensor_size: 64,
+            neural_compression: false,
+            target_size_hint: None,
+            dictionary: None,
+        });
+        let patch = differ.diff_from_bytes(&old_bytes, &new_bytes).unwrap();
+        assert_eq!(patch.compression, CompressionMethod::Zstd { level: 3 });
+
+        let patcher = GGUFPatcher::new();
+        let (patched_bytes, verification) = patcher.apply_and_verify(&old_bytes, &patch).unwrap();
+
+        assert!(verification.source_valid);
+        assert!(verification.patch_valid);
+        assert_eq!(patched_bytes, new_bytes);
+
+        // Verify the patched GGUF parses cleanly and has exact target tensor values
+        let parsed_patched = parser.parse(&patched_bytes).unwrap();
+        assert_eq!(parsed_patched.tensors.len(), 2);
+        let expected_w1_bytes: Vec<u8> = w1_new.iter().flat_map(|f| f.to_le_bytes()).collect();
+        assert_eq!(parsed_patched.tensors[0].data, expected_w1_bytes);
     }
 }

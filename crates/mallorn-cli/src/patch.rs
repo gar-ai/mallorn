@@ -5,9 +5,66 @@ use indicatif::{ProgressBar, ProgressStyle};
 use mallorn_core::streaming::{
     StreamConfig, StreamProgress, StreamingPatcher, TensorIndex, TensorLocation,
 };
+use mallorn_core::{is_signed_patch, SignedPatch};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
+
+/// Unwrap and verify a signed MSIG patch envelope if present.
+///
+/// Rejects unsigned patches when `verify_key` or `min_version` is specified.
+fn unwrap_patch_data(
+    raw_data: Vec<u8>,
+    verify_key: Option<&Path>,
+    min_version: Option<u64>,
+) -> Result<Vec<u8>> {
+    if is_signed_patch(&raw_data) {
+        let signed = SignedPatch::from_bytes(&raw_data)
+            .map_err(|e| anyhow::anyhow!("Failed to parse signed patch: {}", e))?;
+
+        if let Some(key_path) = verify_key {
+            let key_bytes = fs::read(key_path)
+                .with_context(|| format!("Failed to read public key {:?}", key_path))?;
+            if key_bytes.len() != 32 {
+                anyhow::bail!(
+                    "Invalid public key size: expected 32 bytes, got {}",
+                    key_bytes.len()
+                );
+            }
+            let key_array: [u8; 32] = key_bytes.try_into().unwrap();
+            signed
+                .verify_with_key(&key_array)
+                .map_err(|e| anyhow::anyhow!("Signature verification failed: {}", e))?;
+            println!(
+                "  Signature: verified (trusted key, version {})",
+                signed.version
+            );
+        } else {
+            signed
+                .verify()
+                .map_err(|e| anyhow::anyhow!("Signature verification failed: {}", e))?;
+            println!(
+                "  Signature: verified (embedded key, version {})",
+                signed.version
+            );
+        }
+
+        if let Some(min_ver) = min_version {
+            signed
+                .check_version(min_ver)
+                .map_err(|e| anyhow::anyhow!("Version check failed: {}", e))?;
+        }
+
+        Ok(signed.patch_data)
+    } else {
+        if verify_key.is_some() || min_version.is_some() {
+            anyhow::bail!(
+                "Patch is not signed (missing MSIG header), but --verify-key or --min-version was specified"
+            );
+        }
+        Ok(raw_data)
+    }
+}
 
 /// Detect patch format from magic bytes
 fn detect_patch_format(data: &[u8]) -> Result<PatchFormat> {
@@ -66,6 +123,8 @@ pub fn run(
     output: &Path,
     streaming: bool,
     buffer_size: usize,
+    verify_key: Option<&Path>,
+    min_version: Option<u64>,
 ) -> Result<()> {
     println!("Applying patch...");
     println!("  Model: {}", model.display());
@@ -80,12 +139,13 @@ pub fn run(
 
     // Streaming mode for large models
     if streaming {
-        return run_streaming(model, patch, output, buffer_size);
+        return run_streaming(model, patch, output, buffer_size, verify_key, min_version);
     }
 
     // Read files
     let model_data = fs::read(model).context("Failed to read model file")?;
-    let patch_data = fs::read(patch).context("Failed to read patch file")?;
+    let raw_patch_data = fs::read(patch).context("Failed to read patch file")?;
+    let patch_data = unwrap_patch_data(raw_patch_data, verify_key, min_version)?;
 
     // Detect patch format
     let format = detect_patch_format(&patch_data)?;
@@ -276,9 +336,17 @@ impl StreamProgress for CliProgress {
 }
 
 /// Apply patch in streaming mode for large models
-fn run_streaming(model: &Path, patch: &Path, output: &Path, buffer_size: usize) -> Result<()> {
+fn run_streaming(
+    model: &Path,
+    patch: &Path,
+    output: &Path,
+    buffer_size: usize,
+    verify_key: Option<&Path>,
+    min_version: Option<u64>,
+) -> Result<()> {
     // Read patch file to get metadata and operations
-    let patch_data = fs::read(patch).context("Failed to read patch file")?;
+    let raw_patch_data = fs::read(patch).context("Failed to read patch file")?;
+    let patch_data = unwrap_patch_data(raw_patch_data, verify_key, min_version)?;
     let format = detect_patch_format(&patch_data)?;
     println!("  Format: {:?}", format);
 
@@ -302,7 +370,15 @@ fn run_streaming(model: &Path, patch: &Path, output: &Path, buffer_size: usize) 
                 println!();
                 println!("TensorRT patches don't support streaming mode.");
                 println!("Falling back to standard mode...");
-                return run(model, patch, output, false, buffer_size);
+                return run(
+                    model,
+                    patch,
+                    output,
+                    false,
+                    buffer_size,
+                    verify_key,
+                    min_version,
+                );
             }
         };
 
@@ -405,4 +481,48 @@ fn run_streaming(model: &Path, patch: &Path, output: &Path, buffer_size: usize) 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mallorn_core::generate_keypair;
+
+    #[test]
+    fn test_unwrap_signed_patch_with_key_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let (signing_key, verifying_key) = generate_keypair();
+        let (_, other_verifying_key) = generate_keypair();
+
+        let pub_path = dir.path().join("trusted.pub");
+        let other_pub_path = dir.path().join("other.pub");
+        fs::write(&pub_path, verifying_key.to_bytes()).unwrap();
+        fs::write(&other_pub_path, other_verifying_key.to_bytes()).unwrap();
+
+        let inner = b"GGUP_inner_patch_payload".to_vec();
+        let signed = SignedPatch::new(inner.clone(), &signing_key, 5).unwrap();
+        let envelope = signed.to_bytes();
+
+        // Valid trusted key + valid min_version succeeds
+        let unwrapped = unwrap_patch_data(envelope.clone(), Some(&pub_path), Some(3)).unwrap();
+        assert_eq!(unwrapped, inner);
+
+        // Embedded key (no --verify-key) succeeds
+        let unwrapped_embedded = unwrap_patch_data(envelope.clone(), None, Some(5)).unwrap();
+        assert_eq!(unwrapped_embedded, inner);
+
+        // Wrong trusted key fails
+        assert!(unwrap_patch_data(envelope.clone(), Some(&other_pub_path), None).is_err());
+
+        // Downgrade (min_version > patch.version) fails
+        assert!(unwrap_patch_data(envelope, Some(&pub_path), Some(6)).is_err());
+
+        // Unsigned patch rejected when --verify-key or --min-version is required
+        assert!(unwrap_patch_data(inner.clone(), Some(&pub_path), None).is_err());
+        assert!(unwrap_patch_data(inner.clone(), None, Some(1)).is_err());
+
+        // Unsigned patch allowed when neither flag is set
+        let passthrough = unwrap_patch_data(inner.clone(), None, None).unwrap();
+        assert_eq!(passthrough, inner);
+    }
 }

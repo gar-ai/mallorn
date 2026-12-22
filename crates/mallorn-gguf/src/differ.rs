@@ -105,7 +105,7 @@ impl GGUFDiffer {
             source_hash: sha256(&old.raw_data),
             target_hash: sha256(&new.raw_data),
             operations,
-            compression: CompressionMethod::Lz4, // GGUF prefers LZ4
+            compression: self.compressor.method(),
             metadata: PatchMetadata {
                 source_version: old
                     .metadata
@@ -154,24 +154,25 @@ impl GGUFDiffer {
 
                 // If delta is mostly zeros, compress it
                 if sparsity > 0.5 {
-                    let compressed = self
+                    let compressed_delta = self
                         .compressor
                         .compress(&delta, new_tensor.ggml_type.into())
                         .map_err(|e| DiffError::CompressionFailed(e.to_string()))?;
 
-                    // Only use delta if it's smaller than replacement
-                    if compressed.len() < new_tensor.data.len() {
+                    let compressed_full = self
+                        .compressor
+                        .compress(&new_tensor.data, new_tensor.ggml_type.into())
+                        .map_err(|e| DiffError::CompressionFailed(e.to_string()))?;
+
+                    // Only use delta if compressed delta is smaller than compressed replacement
+                    if compressed_delta.len() < compressed_full.len() {
                         Ok(PatchOperation::DeltaTensor {
                             name: new_tensor.name.clone(),
-                            delta: compressed,
+                            delta: compressed_delta,
                             delta_format: DeltaFormat::Xor,
                             compression: None,
                         })
                     } else {
-                        let compressed_full = self
-                            .compressor
-                            .compress(&new_tensor.data, new_tensor.ggml_type.into())
-                            .map_err(|e| DiffError::CompressionFailed(e.to_string()))?;
                         Ok(PatchOperation::ReplaceTensor {
                             name: new_tensor.name.clone(),
                             data: compressed_full,
@@ -293,6 +294,7 @@ mod tests {
             }],
             raw_data: vec![0u8; 100],
             alignment: 32,
+            data_start: 32,
         };
 
         let differ = GGUFDiffer::new();
@@ -313,5 +315,39 @@ mod tests {
 
         assert!(differ_parallel.parallel);
         assert!(!differ_sequential.parallel);
+    }
+
+    #[test]
+    fn test_diff_records_actual_compression_method() {
+        let model = GGUFModel {
+            version: 3,
+            tensor_count: 1,
+            metadata: HashMap::new(),
+            tensors: vec![GGUFTensor {
+                name: "test.weight".into(),
+                n_dimensions: 1,
+                dimensions: vec![16],
+                ggml_type: GGMLType::F32,
+                offset: 0,
+                data: vec![0u8; 64],
+            }],
+            raw_data: vec![0u8; 96],
+            alignment: 32,
+            data_start: 32,
+        };
+
+        let differ_zstd = GGUFDiffer::with_options(DiffOptions {
+            compression: CompressionMethod::Zstd { level: 5 },
+            ..DiffOptions::default()
+        });
+        let patch_zstd = differ_zstd.diff(&model, &model).unwrap();
+        assert_eq!(patch_zstd.compression, CompressionMethod::Zstd { level: 5 });
+
+        let differ_lz4 = GGUFDiffer::with_options(DiffOptions {
+            compression: CompressionMethod::Lz4,
+            ..DiffOptions::default()
+        });
+        let patch_lz4 = differ_lz4.diff(&model, &model).unwrap();
+        assert_eq!(patch_lz4.compression, CompressionMethod::Lz4);
     }
 }

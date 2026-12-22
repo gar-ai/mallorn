@@ -171,7 +171,10 @@ impl Fingerprint {
 
     /// Check if two fingerprints match
     fn matches(&self, other: &Fingerprint) -> bool {
-        self.combined_hash == other.combined_hash
+        self.format == other.format
+            && self.header_hash == other.header_hash
+            && self.tail_hash == other.tail_hash
+            && self.file_size == other.file_size
     }
 
     /// Get a short version of the fingerprint for display
@@ -795,18 +798,21 @@ pub fn fingerprint(model_path: &str) -> PyResult<Fingerprint> {
     let fp = ModelFingerprint::from_file(path)
         .map_err(|e| PyValueError::new_err(format!("Failed to compute fingerprint: {}", e)))?;
 
-    // Create combined hash by XOR-ing header and tail hashes
-    let mut combined = [0u8; 16];
-    for (i, byte) in combined.iter_mut().enumerate() {
-        *byte = fp.header_hash[i] ^ fp.tail_hash[i];
-    }
+    // Derive combined hash from format, header_hash, tail_hash, and file_size
+    // (avoids XOR cancellation when header_hash == tail_hash on <68KB files)
+    let mut combined_input = Vec::with_capacity(fp.format.len() + 16 + 16 + 8);
+    combined_input.extend_from_slice(fp.format.as_bytes());
+    combined_input.extend_from_slice(&fp.header_hash);
+    combined_input.extend_from_slice(&fp.tail_hash);
+    combined_input.extend_from_slice(&fp.file_size.to_le_bytes());
+    let combined = mallorn_core::sha256(&combined_input);
 
     Ok(Fingerprint {
         format: fp.format.clone(),
         file_size: fp.file_size,
         header_hash: hex::encode(fp.header_hash),
         tail_hash: hex::encode(fp.tail_hash),
-        combined_hash: hex::encode(combined),
+        combined_hash: hex::encode(&combined[..16]),
     })
 }
 
@@ -893,15 +899,55 @@ mod tests {
             combined_hash: "combined789".to_string(),
         };
 
-        let fp3 = Fingerprint {
+        let fp_diff_header = Fingerprint {
             format: "tflite".to_string(),
+            file_size: 1000,
+            header_hash: "zzz999".to_string(),
+            tail_hash: "def456".to_string(),
+            combined_hash: "combined789".to_string(),
+        };
+
+        let fp_diff_size = Fingerprint {
+            format: "tflite".to_string(),
+            file_size: 2000,
+            header_hash: "abc123".to_string(),
+            tail_hash: "def456".to_string(),
+            combined_hash: "combined789".to_string(),
+        };
+
+        let fp_diff_format = Fingerprint {
+            format: "gguf".to_string(),
             file_size: 1000,
             header_hash: "abc123".to_string(),
             tail_hash: "def456".to_string(),
-            combined_hash: "different".to_string(),
+            combined_hash: "combined789".to_string(),
         };
 
         assert!(fp1.matches(&fp2));
-        assert!(!fp1.matches(&fp3));
+        assert!(!fp1.matches(&fp_diff_header));
+        assert!(!fp1.matches(&fp_diff_size));
+        assert!(!fp1.matches(&fp_diff_format));
+    }
+
+    #[test]
+    fn test_small_files_do_not_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("small1.gguf");
+        let f2 = dir.path().join("small2.gguf");
+
+        let mut d1 = b"GGUF".to_vec();
+        d1.extend_from_slice(&[1u8; 1024]);
+        let mut d2 = b"GGUF".to_vec();
+        d2.extend_from_slice(&[2u8; 1024]);
+
+        fs::write(&f1, &d1).unwrap();
+        fs::write(&f2, &d2).unwrap();
+
+        let fp1 = fingerprint(f1.to_str().unwrap()).unwrap();
+        let fp2 = fingerprint(f2.to_str().unwrap()).unwrap();
+
+        assert!(!fp1.matches(&fp2));
+        assert_ne!(fp1.combined_hash, fp2.combined_hash);
+        assert!(fp1.matches(&fp1));
     }
 }
